@@ -4,16 +4,20 @@
 //   job.plan (서버 결과) ─┬─▶ previewPlan(plan, draft) ─▶ 평면·속성 패널 (고칠 내용 미리보기)
 //                        └─▶ 3D (서버가 만든 glb — 적용해야 바뀐다)
 //   사용자가 고친 것 ─▶ draft ─(적용)─▶ POST /supplement ─▶ revision+1 ─▶ 폴링 ─▶ 새 job.plan·glb
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
-import { Badge, Button, PanelSection, Segmented, SpecList, TextField, cx, useToast } from "@design";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button, Checkbox, PanelSection, Segmented, Select, SpecList, StageBar, TextField, cx, useToast } from "@design";
 import { ApiError, downloadName, fileUrl, supplement, type Job, type Plan } from "./api";
-import { PlanView } from "./PlanView";
+import { PlanView, type PlanOverlay } from "./PlanView";
+import { useSourceImage } from "./sourceImages";
 import { Inspector } from "./Inspector";
 import {
   OPENING_LABEL, REASON_LABEL, SCALE_LABEL, buildingWidthMm, elementName, findElement, mm, planBounds,
 } from "./plan";
 import { changeCount, changeList, emptyDraft, previewPlan, removedSet, toRequest, type Draft } from "./draft";
 import { checkPlan, checksById, hasOtherPlans, type Check } from "./checks";
+import { LEVEL_LABEL, review, type Finding } from "./rules";
+import { USE_LABEL, defaultFloorHeight, type UseKey } from "./building";
+import { returnFor, saveUse, useFor } from "./navContext";
 
 // three.js는 무거워서(약 600KB) 이 화면에서만 불러온다
 const Viewer3D = lazy(() => import("./Viewer3D").then((m) => ({ default: m.Viewer3D })));
@@ -34,6 +38,24 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
   const [sending, setSending] = useState(false);
   const [viewerErr, setViewerErr] = useState<string>();
   const [kind, setKind] = useState<KindFilter>("all");
+  const multiPlans = !!onSplit && hasOtherPlans(plan); // 한 장에 평면이 여러 개(백엔드는 가장 큰 것만 변환)
+  // 건물 화면에서 왔으면 돌아갈 곳(그 건물의 용도로 위험 검토도 본다)
+  const back = useMemo(() => returnFor(job.id), [job.id]);
+  const [use, setUseState] = useState<UseKey>(() => back?.use ?? useFor(job.id) ?? "apartment");
+  const setUse = (u: UseKey) => { setUseState(u); saveUse(job.id, u); };
+  // 원본 도면 겹쳐 보기(평면 보기). 원본은 이 브라우저에 보관한 것 — 없으면 다시 고르게 한다
+  const imagePlan = plan.source.type === "image" && !!plan.source.width_px && !!plan.source.height_px && !!plan.scale.mm_per_px;
+  const source = useSourceImage(job.id, imagePlan);
+  const [overlayOn, setOverlayOn] = useState(true);
+  const [overlayOpacity, setOverlayOpacity] = useState(0.5);
+  const [pickErr, setPickErr] = useState<string>();
+  const overlay: PlanOverlay | null =
+    imagePlan && overlayOn && source.img
+      ? { url: source.img.url, widthPx: plan.source.width_px!, heightPx: plan.source.height_px!, mmPerPx: plan.scale.mm_per_px!, opacity: overlayOpacity }
+      : null;
+  // 인식에 쓴 그림과 고른 원본의 가로세로 비가 다르면 정확히 겹치지 않는다(시험용 Fake 모델은 그림과 상관없는 크기로 인식한다)
+  const overlayMismatch = !!(imagePlan && source.img &&
+    Math.abs(source.img.width / source.img.height - plan.source.width_px! / plan.source.height_px!) > 0.02 * (plan.source.width_px! / plan.source.height_px!));
 
   const preview = useMemo(() => previewPlan(plan, draft), [plan, draft]);
   const removed = useMemo(() => removedSet(plan, draft), [plan, draft]);
@@ -53,6 +75,14 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
     [preview, removed],
   );
   const checkMap = useMemo(() => checksById(checks), [checks]);
+  // 위험 검토 — 건물 화면과 같은 규칙(rules.ts)을 이 층 하나에. 고친 내용이 반영된 Plan으로 바로 다시 계산한다.
+  // 계단·2층 이상 창은 층 쌓기 정보가 있어야 해서 건물 화면에서 본다
+  const risks = useMemo(
+    () => review([{ jobId: job.id, name: "1F", heightMm: defaultFloorHeight(preview), stairs: [], plan: preview, index: 0 }], use)
+      .filter((f) => !removed.has(f.elementId))
+      .sort((a, b) => (a.level === b.level ? 0 : a.level === "law" ? -1 : 1)),
+    [job.id, preview, use, removed],
+  );
   const issueIds = useMemo(() => new Set(checks.filter((c) => c.level === "error" && c.id !== "plan").map((c) => c.id)), [checks]);
   const changes = useMemo(() => changeList(plan, draft), [plan, draft]);
   const pending = changeCount(draft);
@@ -104,8 +134,40 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
   const isDone = (r: (typeof rows)[number]) => !r.checks.length && draft.resolved.includes(r.id);
   const shownRows = kind === "all" ? rows : rows.filter((r) => r.kind === kind);
   const left = rows.filter((r) => !isDone(r)).length;
+  // 확인할 것 차례로 넘기기 — 지금 보이는 종류(전체·벽·문·창)에서 아직 안 끝난 요소를 목록 순서(오류 먼저)대로.
+  // 맞춤법 검사기·코드 리뷰처럼 "다음"으로 하나씩 보고, 확인하면 다음 것으로 넘어간다. 키보드: N 다음 · P 이전
+  const queue = shownRows.filter((r) => !isDone(r)).map((r) => r.id);
+  const qPos = selected ? queue.indexOf(selected) : -1;
+  const step = (dir: 1 | -1, skip?: string) => {
+    const q = skip ? queue.filter((id) => id !== skip) : queue;
+    if (!q.length) return; // 마지막 것을 확인했으면 그대로 둔다(확인 완료 취소를 바로 누를 수 있게)
+    const from = skip ?? selected;
+    const i = from ? queue.indexOf(from) : -1;
+    if (i < 0) return setSelected(dir > 0 ? q[0] : q[q.length - 1]);
+    // queue에서 지금 자리 다음(이전)에 오는 것 중 q에 남은 첫 요소, 끝이면 처음으로 돌아간다
+    for (let k = 1; k <= queue.length; k++) {
+      const id = queue[(i + dir * k + queue.length * 2) % queue.length];
+      if (q.includes(id)) return setSelected(id);
+    }
+  };
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if (document.querySelector("dialog[open], [role=dialog]")) return; // 도면 나누기 같은 창이 떠 있으면 그 창 차례
+      const k = e.key.toLowerCase();
+      if (k === "n") { e.preventDefault(); stepRef.current(1); }
+      else if (k === "p") { e.preventDefault(); stepRef.current(-1); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const planChecks = checkMap.get("plan") ?? [];
   const selChecks = selected ? checkMap.get(selected) ?? [] : [];
+  const selRisks = selected ? risks.filter((f) => f.elementId === selected) : [];
 
   return (
     <div className="pt-6">
@@ -114,6 +176,8 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
         <div className="min-w-0">
           <p className="eyebrow mb-2">인식 결과 · 리비전 <span className="tabular-nums">{job.result_revision}</span></p>
           <h1 className="truncate font-display text-display-sm tracking-display">{job.input.filename}</h1>
+          {/* 이 화면이 무엇인지 한 줄 — 건물 화면과 역할이 다르다 */}
+          <p className="mt-1 text-body-sm text-ink-3">이 층의 벽·문·창을 확인하고 고치는 화면 · 3D는 받게 될 결과(.glb·.dxf) 그대로예요</p>
         </div>
         <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
           {others.length ? (
@@ -124,13 +188,17 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
               ))}
             </p>
           ) : null}
-          {onBuilding ? <Button variant="secondary" onClick={onBuilding}>건물로 보기 · 위층 추가</Button> : null}
+          {/* 건물 보기 하나로: 평면이 여러 개인 도면이면 모든 평면을 따로 올려 건물로 세우고(도면 나누기), 아니면 이 평면을 1층으로 하는 건물.
+              전에는 "도면 나누기"와 "건물로 보기"가 따로 있어 무엇이 다른지 알기 어려웠다(2026-12-01) */}
+          {/* 건물 화면에서 왔으면 그 건물로 돌아간다 — "건물로 보기"는 이 층 하나짜리 새 건물을 만들어 원래 건물을 잃었다 */}
+          {back ? <Button variant="secondary" href={back.hash}>← 건물로 돌아가기</Button>
+            : multiPlans ? <Button variant="secondary" onClick={onSplit}>모든 평면을 건물로 보기</Button>
+            : onBuilding ? <Button variant="secondary" onClick={onBuilding}>건물로 보기 · 위층 추가</Button> : null}
           {dxf ? (
             <Button href={dxf} download={downloadName(job, "dxf")} variant={pending === 0 ? "primary" : "secondary"}>
               .dxf 받기 <span className={cx("text-label", pending === 0 ? "opacity-80" : "text-ink-3")}>벽별 블록</span>
             </Button>
           ) : null}
-          {onSplit ? <Button variant="text" onClick={onSplit}>도면 나누기</Button> : null}
           <Button variant="text" onClick={onRestart}>다른 도면</Button>
         </div>
       </header>
@@ -178,11 +246,51 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
                 <p className="grid aspect-4/3 place-items-center p-6 text-center text-body-sm text-ink-3">{viewerErr ?? "3D 파일이 없어요."}</p>
               )
             ) : (
-              <div className="aspect-4/3 px-3 pt-14 pb-3">
-                <PlanView plan={preview} removed={removed} review={reviewIds} risky={issueIds} selected={selected} onSelect={setSelected} />
-              </div>
+              <>
+                <div className={cx("aspect-4/3 px-3 pt-14 pb-3", imagePlan && "md:pb-16")}>
+                  <PlanView plan={preview} removed={removed} review={reviewIds} risky={issueIds} selected={selected} onSelect={setSelected} overlay={overlay} />
+                </div>
+                {imagePlan ? (
+                  <StageBar label="원본 도면">
+                    {source.img ? (
+                      <>
+                        <Checkbox size="sm" label="원본 겹쳐 보기" checked={overlayOn} onChange={(e) => setOverlayOn(e.target.checked)} />
+                        <label className={cx("flex min-w-48 flex-1 items-center gap-3 text-label text-ink-2", !overlayOn && "opacity-50")}>
+                          <span className="shrink-0">진하기</span>
+                          <input type="range" min={0.1} max={1} step={0.05} value={overlayOpacity} disabled={!overlayOn}
+                            onChange={(e) => setOverlayOpacity(Number(e.target.value))}
+                            className="min-w-0 flex-1 accent-(--color-ink)" aria-valuetext={`${Math.round(overlayOpacity * 100)}%`} />
+                          <span className="w-10 shrink-0 text-right tabular-nums text-ink">{Math.round(overlayOpacity * 100)}%</span>
+                        </label>
+                      </>
+                    ) : source.img === null ? (
+                      <span className="text-label text-ink-3">이 브라우저에 원본이 없어요(다른 기기에서 올렸거나 기록을 지웠어요)</span>
+                    ) : (
+                      <span className="text-label text-ink-3">원본을 찾는 중…</span>
+                    )}
+                    {source.img !== undefined ? (
+                      <label className="cursor-pointer text-label text-ink-2 underline underline-offset-4 hover:text-ink">
+                        {source.img ? "다른 원본 고르기" : "원본 고르기"}
+                        <input type="file" accept=".png,.jpg,.jpeg,.bmp,.webp,.tif,.tiff" className="sr-only"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = "";
+                            if (!f) return;
+                            setPickErr(undefined);
+                            try { await source.pick(f); setOverlayOn(true); } catch { setPickErr("이 파일은 브라우저에서 열 수 없어요. PNG·JPG로 골라 주세요."); }
+                          }} />
+                      </label>
+                    ) : null}
+                  </StageBar>
+                ) : null}
+              </>
             )}
           </div>
+          {tab === "plan" && (overlayMismatch || pickErr) ? (
+            <p role="status" className="mt-3 text-label text-ink-2">
+              {pickErr ?? `원본(${source.img!.width} × ${source.img!.height} px)과 인식에 쓴 그림(${plan.source.width_px} × ${plan.source.height_px} px)의 가로세로 비가 달라 정확히 겹치지 않아요. 다른 그림을 골랐거나, 시험용 모델이 돌고 있을 수 있어요.`}
+            </p>
+          ) : null}
           {/* 무대 아래: 색 약속 + 수치 한 줄 */}
           <Legend />
           <SpecList
@@ -200,11 +308,11 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
         {/* 오른쪽 패널 하나: 번호 붙은 묶음을 선으로 나눈다 */}
         <aside aria-label="확인하고 고치기" className="min-w-0 lg:col-span-4">
           {/* 평면이 여러 개인 도면 알림 (백엔드는 가장 큰 평면만 변환) */}
-          {hasOtherPlans(plan) && onSplit ? (
+          {multiPlans ? (
             <div role="status" className="mb-5 border-t-2 border-(--color-review) pt-4">
               <p className="text-body-sm font-semibold text-ink">이 도면에는 평면이 여러 개 있어요</p>
-              <p className="mt-1 text-body-sm text-ink-2">지금은 가장 큰 평면 하나만 변환했어요. 평면마다 나눠 올리면 각각 건물로 세우고, 같은 건물의 층이면 쌓아 볼 수 있어요.</p>
-              <Button variant="secondary" size="sm" className="mt-3" onClick={onSplit}>도면 나누기</Button>
+              <p className="mt-1 text-body-sm text-ink-2">지금은 가장 큰 평면 하나만 변환했어요. 모든 평면을 따로 올려 각각 건물로 세우고, 같은 건물의 층이면 쌓아 볼 수 있어요.</p>
+              <Button variant="secondary" size="sm" className="mt-3" onClick={onSplit}>모든 평면을 건물로 보기</Button>
             </div>
           ) : null}
           <ScalePanel plan={plan} draft={draft} setDraft={setDraft} items={planItems} />
@@ -213,7 +321,8 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
             {selected ? (
               <>
                 {selChecks.length ? <CheckNotes checks={selChecks} className="mb-4" /> : null}
-                <Inspector key={selected} plan={plan} preview={preview} draft={draft} setDraft={setDraft} id={selected} onSelect={setSelected} />
+                {selRisks.length ? <RiskNotes risks={selRisks} className="mb-4" /> : null}
+                <Inspector key={selected} plan={plan} preview={preview} draft={draft} setDraft={setDraft} id={selected} onSelect={setSelected} onResolved={(id) => step(1, id)} />
               </>
             ) : (
               <p className="text-body-sm text-ink-3">3D나 평면에서 벽·문·창을 누르면 여기서 값을 고칠 수 있어요.</p>
@@ -235,6 +344,23 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
                     value: v, label, count: (v === "all" ? rows : rows.filter((r) => r.kind === v)).length || undefined,
                   }))}
                 />
+                {/* 차례로 넘기기 */}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-y border-line py-2" role="group" aria-label="확인할 것 차례로 보기">
+                  {queue.length ? (
+                    <>
+                      <span className="text-body-sm text-ink-2">
+                        확인할 것 <span className="tabular-nums text-ink">{qPos >= 0 ? `${qPos + 1} / ${queue.length}` : `${queue.length}개`}</span>
+                      </span>
+                      <span className="ml-auto flex items-center gap-1">
+                        <Button size="sm" variant="text" onClick={() => step(-1)} aria-keyshortcuts="P">‹ 이전</Button>
+                        <Button size="sm" variant="secondary" onClick={() => step(1)} aria-keyshortcuts="N">{qPos >= 0 ? "다음 ›" : "처음부터 보기 ›"}</Button>
+                      </span>
+                      <span className="w-full text-label text-ink-3">키보드 N 다음 · P 이전 · 확인하면 다음 것으로 넘어가요</span>
+                    </>
+                  ) : (
+                    <span className="text-body-sm text-ink-2">이 종류는 모두 확인했어요.</span>
+                  )}
+                </div>
                 <ul className="divide-y divide-line">
                   {shownRows.map((r) => {
                     const done = isDone(r);
@@ -273,7 +399,40 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
             )}
           </PanelSection>
 
-          <PanelSection n="04" title="바뀔 내용" meta={`${pending}개`}>
+          <PanelSection n="04" title="위험 검토" meta={`${risks.length}건 · ${USE_LABEL[use]} 기준`}>
+            <Select label="건물 용도" value={use} onChange={(e) => setUse(e.target.value as UseKey)}
+              options={(Object.keys(USE_LABEL) as UseKey[]).map((k) => ({ value: k, label: USE_LABEL[k] }))} />
+            {risks.length ? (
+              <ul className="mt-3 divide-y divide-line border-y border-line" aria-label="위험 요소">
+                {risks.map((f, i) => {
+                  const pickable = f.kind !== "floor";
+                  const on = selected === f.elementId;
+                  const body = (
+                    <>
+                      <span className="flex items-baseline justify-between gap-2">
+                        <span className="text-body-sm font-medium text-ink">{f.kind === "floor" ? "바닥·천장" : elementName(findElement(preview, f.elementId), f.elementId)} · {f.title}</span>
+                        <span className={cx("shrink-0 text-label", f.level === "law" ? "font-medium text-danger" : "text-ink-3")}>{LEVEL_LABEL[f.level]}</span>
+                      </span>
+                      <span className="block text-label tabular-nums text-ink-2"><span className="font-medium text-danger">{f.measured}</span> → 기준 {f.standard}</span>
+                    </>
+                  );
+                  return (
+                    <li key={`${f.key}-${f.title}-${i}`}>
+                      {pickable ? (
+                        <button type="button" onClick={() => setSelected(on ? null : f.elementId)} aria-pressed={on}
+                          className="block w-full py-2.5 text-left transition-colors duration-150 hover:bg-surface-2 aria-pressed:bg-surface-2">{body}</button>
+                      ) : <div className="py-2.5">{body}</div>}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="mt-3 text-body-sm text-ink-3">이 층에서는 {USE_LABEL[use]} 기준에 못 미치는 곳을 찾지 못했어요.</p>
+            )}
+            <p className="mt-2 text-label text-ink-3">이 층만 봐요(천장 높이·문 폭·벽 두께). 계단·위층 창 추락은 건물 화면에서 층을 쌓아 검토해요. 참고용이에요 — 법령 원문으로 확인해 주세요.</p>
+          </PanelSection>
+
+          <PanelSection n="05" title="바뀔 내용" meta={`${pending}개`}>
             {changes.length ? (
               <ul className="space-y-1.5">
                 {changes.map((c) => (
@@ -404,6 +563,21 @@ function AllElements({ plan, removed, selected, onSelect, flagged, errors }: { p
         ))}
       </ul>
     </details>
+  );
+}
+
+/** 위험 검토에서 걸린 내용 — 기준·근거·왜 위험한지 */
+function RiskNotes({ risks, className }: { risks: Finding[]; className?: string }) {
+  return (
+    <ul className={cx("space-y-2", className)}>
+      {risks.map((f, i) => (
+        <li key={`${f.title}-${i}`} className={cx("border-l-2 pl-3", f.level === "law" ? "border-(--color-risk)" : "border-line-strong")}>
+          <p className="text-body-sm font-medium text-ink">{f.title} <span className="text-label font-normal text-ink-3">· {LEVEL_LABEL[f.level]} · {f.measured} → {f.standard}</span></p>
+          <p className="text-label text-ink-2">{f.why}</p>
+          <p className="text-label text-ink-3">근거: {f.basis}</p>
+        </li>
+      ))}
+    </ul>
   );
 }
 

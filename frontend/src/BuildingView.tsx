@@ -27,6 +27,10 @@ type Props = {
   floors: FloorModel[];
   className?: string;
   intro?: boolean; // 처음 세우는 움직임
+  /** 이 층부터만 세운다(아래층은 이미 서 있는 채로 시작). 다른 건물 위에 올렸을 때 올린 층만 다시 세우려고 — 0이면 처음부터 전부 */
+  introFrom?: number;
+  /** 층마다 맞추기(회전·이동, building.ts placeOf). 바뀌어도 모형을 다시 만들지 않고 자리만 옮긴다(다시 세우지 않게) */
+  place?: { rot: number; dx: number; dy: number }[];
   loop?: boolean; // 펼친 뒤 잠시 보여 주고 되감아 반복 (기본 끔 — DESIGN 8장: 혼자 반복하는 움직임은 사용자가 원할 때만)
   layers?: Record<Layer, boolean>;
   findings?: Finding[];
@@ -51,6 +55,7 @@ const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 type Tag = { key: string; kind: Layer; floor: number; name: string; dims: string };
 
 type Api = {
+  setPlace: () => void;
   setLayers: (l: Record<Layer, boolean>) => void;
   setFindings: (f: Finding[]) => void;
   scan: () => void;
@@ -59,7 +64,7 @@ type Api = {
 };
 
 export function BuildingView({
-  floors, className, intro = true, loop = false, layers, findings = [], scanToken = 0, focus = null, onFocus, selected = null, onSelect, compactLabels = false, fit = 1, shiftY = 0,
+  floors, className, intro = true, introFrom = 0, place, loop = false, layers, findings = [], scanToken = 0, focus = null, onFocus, selected = null, onSelect, compactLabels = false, fit = 1, shiftY = 0,
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const api = useRef<Api | null>(null);
@@ -67,6 +72,9 @@ export function BuildingView({
   cb.current = { onFocus, onSelect };
   const init = useRef({ layers, findings, focus, selected });
   init.current = { layers, findings, focus, selected };
+  const placeRef = useRef(place); // 층 맞추기 — 3D 안에서 늘 최신 값을 읽는다
+  placeRef.current = place;
+  const placeKey = JSON.stringify(place ?? []);
 
   useEffect(() => {
     const el = host.current!;
@@ -122,15 +130,31 @@ export function BuildingView({
       return isFinite(a) ? { x: (a + b) / 2, z: (c + d) / 2 } : null;
     });
     const c0 = centers.find((c) => c) ?? { x: 0, z: 0 };
-    const shift = floors.map((f, i) => (f.jobId && centers[i] ? { x: c0.x - centers[i]!.x, z: c0.z - centers[i]!.z } : { x: 0, z: 0 }));
+    // 층 자리: 층 가운데를 축으로 돌리고(rot), 1층 가운데(샘플은 제자리)에 사용자가 옮긴 만큼(dx·dy) 더해 놓는다.
+    // 층 묶음 g의 변환으로: 바깥 = g.position + R·(평면 좌표)  →  g.position = 목표 − R·가운데
+    const placeNow = () => floors.map((_, i) => placeRef.current?.[i] ?? { rot: 0, dx: 0, dy: 0 });
+    const poseOf = (i: number, p: { rot: number; dx: number; dy: number }) => {
+      const ci = centers[i];
+      if (!ci) return { x: 0, z: 0, ry: 0 };
+      const th = (p.rot * Math.PI) / 180, cs = Math.cos(th), sn = Math.sin(th);
+      const base = floors[i].jobId ? c0 : ci;
+      const tx = base.x + p.dx / 1000, tz = base.z - p.dy / 1000;
+      return { x: tx - (cs * ci.x + sn * ci.z), z: tz - (-sn * ci.x + cs * ci.z), ry: th };
+    };
+    const pose0 = placeNow().map((p, i) => poseOf(i, p));
+    const toPlaced = (i: number, x: number, z: number) => {
+      const { x: px, z: pz, ry } = pose0[i], cs = Math.cos(ry), sn = Math.sin(ry);
+      return { x: px + cs * x + sn * z, z: pz - sn * x + cs * z };
+    };
 
-    // 건물 전체 범위 → 가운데 맞추기
+    // 건물 전체 범위 → 가운데 맞추기(처음 자리 기준. 나중에 맞추기를 바꿔도 무대 크기는 그대로)
     let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
     floors.forEach((f, i) => {
       for (const w of f.plan.walls)
         for (const q of [w.start, w.end]) {
-          minX = Math.min(minX, q.x / 1000 + shift[i].x); maxX = Math.max(maxX, q.x / 1000 + shift[i].x);
-          minZ = Math.min(minZ, -q.y / 1000 + shift[i].z); maxZ = Math.max(maxZ, -q.y / 1000 + shift[i].z);
+          const pp = toPlaced(i, q.x / 1000, -q.y / 1000);
+          minX = Math.min(minX, pp.x); maxX = Math.max(maxX, pp.x);
+          minZ = Math.min(minZ, pp.z); maxZ = Math.max(maxZ, pp.z);
         }
     });
     if (!isFinite(minX)) { minX = 0; maxX = 10; minZ = 0; maxZ = 10; }
@@ -180,7 +204,8 @@ export function BuildingView({
 
     floors.forEach((F, fi) => {
       const g = new THREE.Group();
-      g.position.set(shift[fi].x, 0, shift[fi].z);
+      g.position.set(pose0[fi].x, 0, pose0[fi].z);
+      g.rotation.y = pose0[fi].ry;
       root.add(g);
       const rec: FloorRec = {
         g, slab: null as unknown as THREE.Mesh, wallGroups: [], lineGeo: new THREE.BufferGeometry(), lineMat: new THREE.LineBasicMaterial(),
@@ -364,8 +389,17 @@ export function BuildingView({
       f: floors.map((_, i) => ({ slab: 3.0 + i * 1.6, wallA: 3.3 + i * 1.6, wallB: 4.6 + i * 1.4 })),
       expA: 0, expB: 0, end: 0,
     };
+    // 일부만 세우기: k층 아래는 이미 서 있고(시간을 0보다 앞으로), 카메라도 이미 기울고 펼친 채로 시작한다.
+    // 새로 올린 층만 펼쳐진 자리로 내려앉고 벽이 솟는다(전에는 쌓을 때마다 건물 전체를 처음부터 다시 세웠다)
+    const k = Math.min(Math.max(0, Math.floor(introFrom)), floors.length);
+    const partial = k > 0 && k < floors.length;
+    if (partial) {
+      T.planA = T.planB = T.tiltA = T.tiltB = -1;
+      T.f = floors.map((_, i) => (i < k ? { slab: -1, wallA: -1, wallB: -1 } : { slab: 0.3 + (i - k) * 1.6, wallA: 0.6 + (i - k) * 1.6, wallB: 1.9 + (i - k) * 1.4 }));
+    }
     const lastB = T.f.length ? T.f[T.f.length - 1].wallB : 3;
-    T.expA = lastB + 0.6; T.expB = T.expA + 1.6; T.end = T.expB + 0.4;
+    if (partial) { T.expA = T.expB = -1; T.end = lastB + 0.4; }
+    else { T.expA = lastB + 0.6; T.expB = T.expA + 1.6; T.end = T.expB + 0.4; }
 
     // ── 화면 위 글 ──
     const mk = (cls: string, html = "") => { const d = document.createElement("div"); d.className = cls; d.innerHTML = html; el.appendChild(d); return d; };
@@ -402,7 +436,10 @@ export function BuildingView({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.enabled = false;
-    controls.maxPolarAngle = Math.PI / 2 - 0.05;
+    // 가로(빙 돌기)는 제한 없이, 세로는 바로 위(0.05)부터 거의 옆(지평선 바로 위)까지 — 전에는 기본값이라 세로로 끌어도 조금밖에 안 움직였다
+    controls.minPolarAngle = 0.05;
+    controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    controls.rotateSpeed = 0.9;
     controls.minDistance = span * 0.5;
     controls.maxDistance = span * 8;
     let camTween: { p0: THREE.Vector3; t0: THREE.Vector3; p1: THREE.Vector3; t1: THREE.Vector3; s: number; d: number } | null = null;
@@ -490,6 +527,15 @@ export function BuildingView({
     };
     const onLeave = () => { pointerIn = false; };
     const cv = renderer.domElement;
+    // 세우기 시연 중에 누르거나 휠을 굴리면 시연을 바로 끝내고 카메라를 넘긴다(전에는 시연이 끝날 때까지 돌릴 수 없었다).
+    // capture로 먼저 받아서 OrbitControls가 같은 끌기를 바로 회전으로 받게 한다
+    const skipIntro = () => {
+      if (introDone || loop) return;
+      t = T.end; dir = 1; hold = 0; introDone = true;
+      handOff();
+    };
+    cv.addEventListener("pointerdown", skipIntro, { capture: true });
+    cv.addEventListener("wheel", skipIntro, { capture: true, passive: true });
     cv.addEventListener("pointermove", onMove);
     cv.addEventListener("pointerdown", onDown);
     cv.addEventListener("pointerup", onUp);
@@ -573,6 +619,9 @@ export function BuildingView({
     };
 
     api.current = {
+      setPlace: () => {
+        placeNow().forEach((p, i) => { const q = poseOf(i, p); recs[i].g.position.x = q.x; recs[i].g.position.z = q.z; recs[i].g.rotation.y = q.ry; });
+      },
       setLayers: (l) => {
         layerOn = l;
         recs.forEach((r) => (Object.keys(r.layerGroups) as Layer[]).forEach((k) => r.layerGroups[k].forEach((o) => (o.visible = l[k]))));
@@ -832,6 +881,8 @@ export function BuildingView({
       window.removeEventListener("keydown", onKey);
       cv.removeEventListener("pointermove", onMove);
       cv.removeEventListener("pointerdown", onDown);
+      cv.removeEventListener("pointerdown", skipIntro, { capture: true });
+      cv.removeEventListener("wheel", skipIntro, { capture: true });
       cv.removeEventListener("pointerup", onUp);
       cv.removeEventListener("pointerleave", onLeave);
       controls.dispose();
@@ -847,9 +898,10 @@ export function BuildingView({
     };
     // 층 구성이 바뀌면 다시 짓는다. 나머지 값은 아래에서 api로 전달
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [floors, intro, loop, compactLabels]);
+  }, [floors, intro, introFrom, loop, compactLabels]);
 
   useEffect(() => { if (layers) api.current?.setLayers(layers); }, [layers]);
+  useEffect(() => { api.current?.setPlace(); }, [placeKey]);
   useEffect(() => { api.current?.setFindings(findings); }, [findings]);
   useEffect(() => { if (scanToken) api.current?.scan(); }, [scanToken]);
   useEffect(() => { api.current?.setFocus(focus); }, [focus]);

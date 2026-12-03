@@ -1,19 +1,26 @@
-// 순수 함수 테스트 — 객체별 점검(checks.ts), 도면 덩어리 찾기(sheet.ts), 건물 쌓기(building.ts).
+// 순수 함수 테스트 — 객체별 점검(checks.ts), 도면 덩어리 찾기(sheet.ts), 건물 쌓기(building.ts), 내 기록(history.ts).
 // 실행: npm test  (esbuild로 TS를 묶어 node --test로 돌린다. esbuild는 vite가 함께 설치한다)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const dir = mkdtempSync(join(tmpdir(), "autobim-test-"));
-const entry = join(dir, "entry.ts");
-const src = fileURLToPath(new URL("../src/", import.meta.url)).replace(/\\/g, "/");
-writeFileSync(entry, `export * from "${src}checks"; export { findBlobs } from "${src}sheet"; export { stackOnto, unstack, siteLabels, decodeSite, siteHash } from "${src}building";`);
-await build({ entryPoints: [entry], bundle: true, format: "esm", platform: "node", outfile: join(dir, "out.mjs"), logLevel: "silent" });
-const { checkPlan, hasOtherPlans, findBlobs, stackOnto, unstack, siteLabels, decodeSite, siteHash } = await import(pathToFileURL(join(dir, "out.mjs")).href);
+// 시작 코드를 파일로 쓰지 않고 esbuild에 바로 넘긴다(stdin). src 기준 상대 경로라 Windows·macOS·Linux에서 똑같이 찾는다.
+// (전에는 URL.pathname을 썼는데 Windows에서 "/C:/…"가 돼 esbuild가 파일을 못 찾았다)
+await build({
+  stdin: {
+    contents: `export * from "./checks"; export { findBlobs, findRegions } from "./sheet"; export { stackOnto, unstack, siteLabels, decodeSite, siteHash } from "./building"; export { parseHistory, addItem, HISTORY_MAX } from "./history"; export { review } from "./rules";`,
+    resolveDir: fileURLToPath(new URL("../src/", import.meta.url)),
+    loader: "ts",
+  },
+  bundle: true, format: "esm", platform: "node", outfile: join(dir, "out.mjs"), logLevel: "error",
+  define: { "import.meta.env": "{}" }, // api.ts가 읽는 Vite 환경 값 — 테스트에서는 비워 둔다
+});
+const { checkPlan, hasOtherPlans, findBlobs, findRegions, stackOnto, unstack, siteLabels, decodeSite, siteHash, parseHistory, addItem, HISTORY_MAX, review } = await import(pathToFileURL(join(dir, "out.mjs")).href);
 
 // 8m × 5m 방 하나: 외벽 4개 + 문 1개 + 창 1개
 const wall = (id, x0, y0, x1, y1, o = {}) => ({ id, start: { x: x0, y: y0 }, end: { x: x1, y: y1 }, thickness: 200, height: 2400, kind: "exterior", confidence: 0.9, ...o });
@@ -78,6 +85,31 @@ test("도면 덩어리 찾기: 평면 3개 + 테두리 + 작은 글자 → 평�
   assert.equal(findBlobs(ink, W, H, 2).length, 2);
 });
 
+test("평면 2개 도면: 치수선·테두리로 이어져도 2개, 평면 1개짜리는 그대로 1개", () => {
+  const W = 320, H = 200;
+  const mk = () => new Uint8Array(W * H);
+  const box = (ink, x0, y0, x1, y1) => { for (let x = x0; x <= x1; x++) { ink[y0 * W + x] = ink[y1 * W + x] = 1; } for (let y = y0; y <= y1; y++) { ink[y * W + x0] = ink[y * W + x1] = 1; } };
+  const plan = (ink, x0, y0, x1, y1) => { box(ink, x0, y0, x1, y1); box(ink, x0 + 1, y0 + 1, x1 - 1, y1 - 1); const mx = (x0 + x1) >> 1, my = (y0 + y1) >> 1; for (let y = y0; y <= y1; y++) ink[y * W + mx] = 1; for (let x = x0; x <= mx; x++) ink[my * W + x] = 1; };
+  const hline = (ink, x0, x1, y) => { for (let x = x0; x <= x1; x++) ink[y * W + x] = 1; };
+  // 두 평면을 가로지르는 치수선 — 전에는 한 덩어리(1개)로 봤다
+  const a = mk(); plan(a, 20, 30, 145, 160); plan(a, 175, 30, 300, 160); hline(a, 20, 300, 175); hline(a, 20, 300, 18);
+  assert.equal(findBlobs(a, W, H, 4).length, 1, "옛 방식은 1개(재현)");
+  const ra = findRegions(a, W, H, 4);
+  assert.equal(ra.length, 2); assert.ok(ra[0].x < ra[1].x, "왼쪽부터 A·B");
+  // 종이 테두리 + 표제란 선 + 두 평면
+  const b = mk(); box(b, 2, 2, W - 3, H - 3); hline(b, 2, W - 3, 178); plan(b, 20, 25, 145, 160); plan(b, 175, 25, 300, 160);
+  assert.equal(findRegions(b, W, H, 4).length, 2);
+  // 큰 평면 + 작은 평면(큰 평면의 벽이 종이 높이의 80%가 넘는다 — 그 벽까지 지우면 안 된다)
+  const d = mk(); plan(d, 15, 20, 200, 185); plan(d, 225, 60, 305, 150);
+  assert.equal(findRegions(d, W, H, 4).length, 2);
+  // 평면 1개: 종이 폭의 80%를 차지하는 큰 평면 + 치수선 + 종이 테두리 → 나누면 안 된다
+  const one = mk(); box(one, 2, 2, W - 3, H - 3); plan(one, 30, 25, 290, 170); hline(one, 30, 290, 182); for (let x = 60; x < 290; x += 40) for (let y = 25; y <= 170; y++) one[y * W + x] = 1;
+  assert.equal(findRegions(one, W, H, 4).length, 1);
+  // 평면 1개 + 안쪽 큰 방(세로선 없는 넓은 띠)
+  const room = mk(); plan(room, 40, 30, 280, 170);
+  assert.equal(findRegions(room, W, H, 4).length, 1);
+});
+
 test("건물 쌓기·떼기: 층 이름과 건물 이름표", () => {
   const f = (c) => ({ jobId: c.repeat(32), name: "1F", heightMm: 2900, stairs: [] });
   const site = { use: "apartment", stacks: [[f("a")], [f("b")], [f("c")]] };
@@ -93,4 +125,56 @@ test("건물 쌓기·떼기: 층 이름과 건물 이름표", () => {
   const back = decodeSite(siteHash(s2).slice(3));
   assert.deepEqual(back.stacks, s2.stacks);
   assert.equal(decodeSite("bm90LWpzb24"), null);
+});
+
+test("내 기록: 깨진 값은 버리고, 같은 작업은 앞으로, 최대 개수", () => {
+  const id = (c) => c.repeat(32);
+  const ok = { jobId: id("a"), filename: "a.png", at: "2026-11-30T01:00:00Z" };
+  assert.deepEqual(parseHistory(null), []);
+  assert.deepEqual(parseHistory("not json"), []);
+  assert.deepEqual(parseHistory('{"jobId":"x"}'), [], "배열이 아니면 빈 목록");
+  const raw = JSON.stringify([ok, { ...ok }, { jobId: "../etc", at: ok.at }, { jobId: id("b"), at: "어제" }, { jobId: id("c"), filename: "", at: ok.at, sheet: 3 }]);
+  assert.deepEqual(parseHistory(raw), [ok, { jobId: id("c"), filename: "도면", at: ok.at }], "중복·잘못된 ID·잘못된 시각은 빼고, 빈 이름은 '도면'");
+  const b = { jobId: id("b"), filename: "b.png", at: "2026-11-30T02:00:00Z" };
+  assert.deepEqual(addItem([ok, b], { ...ok, at: "2026-11-30T03:00:00Z" }).map((x) => x.jobId[0]), ["a", "b"], "다시 올린 작업은 앞으로");
+  assert.deepEqual(addItem([ok], b).map((x) => x.jobId[0]), ["b", "a"]);
+  const many = Array.from({ length: HISTORY_MAX }, (_, i) => ({ jobId: i.toString(16).padStart(32, "0"), filename: "x", at: ok.at }));
+  const next = addItem(many, b);
+  assert.equal(next.length, HISTORY_MAX);
+  assert.equal(next[0].jobId, b.jobId);
+  assert.ok(!next.some((x) => x.jobId === many[HISTORY_MAX - 1].jobId), "가장 오래된 것이 빠진다");
+});
+
+test("위험 검토: 용도·연면적·계단 종류에 따라 법규/통상 기준이 갈린다", () => {
+  // 가로 W m × 세로 H m 바깥 벽만 있는 층 + 계단 하나(폭 sw m, 길이 4m, 단 수 n)
+  const fl = (Wm, Hm, stairs = [], heightMm = 2900) => ({
+    jobId: "a".repeat(32), name: "1F", heightMm, index: 0, stairs,
+    plan: { ...room(), walls: [wall("w1", 0, 0, Wm * 1000, 0), wall("w2", Wm * 1000, 0, Wm * 1000, Hm * 1000), wall("w3", Wm * 1000, Hm * 1000, 0, Hm * 1000), wall("w4", 0, Hm * 1000, 0, 0)], openings: [] },
+  });
+  const st = (sw, n = 17, kind) => ({ id: "s1", x0: 0, y0: 0, x1: 4000, y1: sw * 1000, steps: n, dir: "x+", ...(kind ? { kind } : {}) });
+  const pick = (fs, title) => fs.filter((f) => f.elementId === "s1" && f.title === title).map((f) => f.level);
+
+  // 단독주택 작은 집(층당 8×5 → 연면적 약 2×41㎡): 폭 0.7m → 법규 아님(200㎡ 이하), 통상 75cm만
+  const small = review([fl(8, 5, [st(0.7)]), fl(8, 5)], "house");
+  assert.deepEqual(pick(small, "계단 폭 부족"), []);
+  assert.deepEqual(pick(small, "계단 폭 좁음"), ["common"]);
+  // 근린생활시설 작은 건물: 폭 0.5m → 60cm 미달이지만 200㎡ 이하라 통상(참고)
+  assert.deepEqual(pick(review([fl(8, 5, [st(0.5)]), fl(8, 5)], "neighborhood"), "계단 폭 부족"), ["common"]);
+  // 큰 단독주택(층당 12×10, 3층 → 연면적 약 380㎡): 1층 계단의 위층 거실 합계 ≥200㎡ → 120cm가 법규. 위층 전부를 더한다(바로 위층 하나만이면 126㎡라 60cm였다)
+  const big = review([fl(12, 10, [st(0.9)]), fl(12, 10), fl(12, 10)], "house");
+  assert.deepEqual(pick(big, "계단 폭 부족"), ["law"]);
+  assert.ok(big.find((f) => f.elementId === "s1" && f.title === "계단 폭 부족").standard.startsWith("1.20"));
+  // 층고 3.2m 계단참: 큰 건물이면 법규, 작은 건물이면 통상
+  assert.deepEqual(pick(review([fl(12, 10, [st(1.3, 18)], 3200), fl(12, 10), fl(12, 10)], "other"), "계단참 필요"), ["law"]);
+  assert.deepEqual(pick(review([fl(8, 5, [st(1.3, 18)], 3200)], "other"), "계단참 필요"), ["common"]);
+
+  // 공동주택: 공용 계단 폭 1.0m → 법규 위반(120cm), 세대 내 계단 폭 1.0m → 통과(75cm)
+  assert.deepEqual(pick(review([fl(8, 5, [st(1.0)])], "apartment"), "계단 폭 부족"), ["law"]);
+  assert.deepEqual(pick(review([fl(8, 5, [st(1.0, 17, "private")])], "apartment"), "계단 폭 부족"), []);
+  // 단높이 2900/16 ≈ 181mm: 공용(18cm 이하) 위반, 세대 내(20cm 이하) 통과
+  assert.deepEqual(pick(review([fl(8, 5, [st(1.3, 16)])], "apartment"), "계단 단높이 초과"), ["law"]);
+  assert.deepEqual(pick(review([fl(8, 5, [st(1.0, 16, "private")])], "apartment"), "계단 단높이 초과"), []);
+  // 계단참: 공용은 2m 넘으면 법규, 세대 내는 의무에서 제외(층고 2.9m → 없음)
+  assert.deepEqual(pick(review([fl(8, 5, [st(1.3)])], "apartment"), "계단참 필요"), ["law"]);
+  assert.deepEqual(pick(review([fl(8, 5, [st(1.0, 17, "private")])], "apartment"), "계단참 필요"), []);
 });

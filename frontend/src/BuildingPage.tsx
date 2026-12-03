@@ -4,17 +4,28 @@
 //   샘플(#sample): 코드에 들어 있는 3층 샘플. 서버 없이 바로 시연.
 //   내 건물(#b=…): 층마다 올린 도면의 작업 ID + 층고·계단·용도. 주소에 다 들어 있어 새로 고쳐도 남는다.
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Checkbox, Dialog, PanelSection, Segmented, Select, SpecList, StageBar, TextField, cx } from "@design";
-import { createJob, getJob, ApiError, errorText, ACCEPT, MAX_UPLOAD_MB, fileUrl, downloadName, type Job } from "./api";
+import { Button, Checkbox, Dialog, Dropzone, PanelSection, Segmented, Select, SpecList, StageBar, TextField, cx } from "@design";
+import { ApiError, errorText, ACCEPT, MAX_UPLOAD_MB, fileUrl, downloadName, type Job } from "./api";
 import {
-  USE_LABEL, SLAB_MM, buildingHash, effectiveStairs, defaultFloorHeight, nextStairId, stairDims, stairRiseTread,
+  USE_LABEL, SLAB_MM, buildingHash, placeOf, effectiveStairs, defaultFloorHeight, nextStairId, stairDims, stairRiseTread,
   type Building, type FloorModel, type FloorRef, type Stair, type UseKey,
 } from "./building";
 import { LEVEL_LABEL, STAIR_STD, review, type Finding } from "./rules";
+
+/** 위험 목록 아래 계단 기준 안내 — rules.ts review와 같은 내용을 사람 말로 */
+const STAIR_NOTE: Record<UseKey, string> = {
+  apartment: "계단 기준(공동주택, 주택건설기준 제16조): 공용 계단 폭 120cm·단높이 18cm 이하·단너비 26cm 이상·2m마다 계단참 / 세대 내 계단 폭 75cm·단높이 20cm 이하·단너비 24cm 이상.",
+  house: "계단 기준(단독주택): 연면적 200㎡를 넘으면 피난·방화규칙 제15조(폭 60cm, 위층 거실 합계 200㎡ 이상이면 120cm, 3m마다 계단참). 단높이 20cm·단너비 24cm·폭 75cm는 통상 기준.",
+  neighborhood: "계단 기준(근린생활시설): 연면적 200㎡를 넘으면 피난·방화규칙 제15조(폭 60cm, 위층 거실 합계 200㎡ 이상이면 120cm, 3m마다 계단참). 단높이·단너비는 법령 수치가 없어 통상 기준.",
+  other: "계단 기준(기타): 연면적 200㎡를 넘으면 피난·방화규칙 제15조(폭 60cm, 위층 거실 합계 200㎡ 이상이면 120cm, 3m마다 계단참). 단높이·단너비는 통상 기준.",
+};
 import { RISK_PIN, elementLabel, groupFindings, sortFindings } from "./riskPin";
 import { ALL_LAYERS, LAYER_LABEL, type Layer } from "./BuildingView";
 import { PlanView } from "./PlanView";
-import { retryable } from "./useJob";
+import { useJobs } from "./useJob";
+import { createJobRemembered } from "./history";
+import { checkPlan } from "./checks";
+import { rememberReturn } from "./navContext";
 
 const BuildingView = lazy(() => import("./BuildingView").then((m) => ({ default: m.BuildingView })));
 
@@ -22,12 +33,14 @@ type Props = {
   sample?: FloorModel[]; building?: Building; onChange?: (b: Building) => void;
   title?: string; // 도면 한 장에서 나온 건물이면 "건물 A"
   back?: { label: string; onClick: () => void }; // 건물 모두 보기로 돌아가기(SitePage)
+  /** 샘플 건물 화면에서 내 도면 올리기 — 첫 화면의 올리기와 같은 길(평면이 여러 개면 나누기 창 → 작업·건물 화면) */
+  upload?: { onFile: (f: File) => void; busy: boolean; error?: string };
 };
 
-export function BuildingPage({ sample, building, onChange, title, back }: Props) {
+export function BuildingPage({ sample, building, onChange, title, back, upload }: Props) {
   // 샘플은 화면 안에서만 고친다(주소에 안 남음)
   const [sampleState, setSampleState] = useState<{ use: UseKey; floors: FloorModel[] } | null>(sample ? { use: "apartment", floors: sample } : null);
-  const jobs = useFloorJobs(building?.floors.map((f) => f.jobId) ?? []);
+  const jobs = useJobs(building?.floors.map((f) => f.jobId) ?? []);
 
   const use: UseKey = sampleState?.use ?? building?.use ?? "apartment";
   const refs: FloorRef[] = sampleState?.floors ?? building?.floors ?? [];
@@ -56,6 +69,16 @@ export function BuildingPage({ sample, building, onChange, title, back }: Props)
   const [focus, setFocus] = useState<number | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [scanToken, setScanToken] = useState(0);
+  const pickFile = useRef<HTMLInputElement>(null); // 샘플 화면의 "내 평면도 올리기"
+  // 층의 작업 화면으로 가기 — 작업 화면이 "← 건물로 돌아가기"와 이 건물의 용도를 쓸 수 있게 남긴다
+  const editFloor = (fi: number) => {
+    const f = refs[fi];
+    if (!f || sampleState) return;
+    rememberReturn({ jobIds: refs.map((x) => x.jobId), hash: location.hash, use });
+    location.hash = `#job-${f.jobId}`;
+  };
+  // 인식 오류(객체별 점검) — 작업 화면과 같은 검사를 층마다. 위험 검토와 달리 "도면을 잘못 읽은 것"이라 작업 화면에서 고친다
+  const recog = floors.map((f) => checkPlan(f.plan));
   const [drawFloor, setDrawFloor] = useState<number | null>(null);
   const [stairSel, setStairSel] = useState<string | null>(null);
   // 계단 그리기 창의 되돌리기: 바꾸기 직전의 계단 목록(주소에 저장되는 원래 값)을 차례로 쌓는다.
@@ -109,6 +132,8 @@ export function BuildingPage({ sample, building, onChange, title, back }: Props)
           {back ? <button type="button" onClick={back.onClick} className="mb-3 block text-label text-ink-3 underline-offset-4 hover:text-ink hover:underline">← {back.label}</button> : null}
           <p className="eyebrow mb-2">{sampleState ? "샘플 건물" : "내 건물"} · <span className="tabular-nums">{refs.length}</span>개 층</p>
           <h1 className="font-display text-display-sm tracking-display">{sampleState ? "샘플 주택" : title ?? "건물 보기"}</h1>
+          {/* 이 화면이 무엇인지 한 줄 — 작업 화면(한 층 고치기)과 역할이 다르다 */}
+          <p className="mt-1 text-body-sm text-ink-3">층을 쌓아 건물 전체를 보고 계단·위험을 검토하는 화면 · 3D는 화면에서 그린 미리보기예요(받는 파일은 층마다 작업 화면에서)</p>
         </div>
         <div className="flex flex-wrap items-end gap-3">
           <div className="w-48">
@@ -119,7 +144,20 @@ export function BuildingPage({ sample, building, onChange, title, back }: Props)
               options={(Object.keys(USE_LABEL) as UseKey[]).map((k) => ({ value: k, label: USE_LABEL[k] }))}
             />
           </div>
+          {!sampleState && refs.length ? (() => {
+            // 들여다보는 층(없으면 1층)의 작업 화면으로 — 돌아올 곳을 남겨 둔다
+            const fi = focus ?? 0;
+            return <Button variant="secondary" onClick={() => editFloor(fi)}>← {refs[fi]?.name ?? "1F"} 벽·문·창 고치기</Button>;
+          })() : null}
           <Button onClick={() => setScanToken((n) => n + 1)} disabledReason={!ready ? "층을 불러오는 중이에요" : undefined}>위험 검토</Button>
+          {/* 샘플을 보다가 바로 내 도면으로 — 아래 층 목록 끝의 올리기 영역과 같은 일 */}
+          {sampleState && upload ? (
+            <>
+              <Button variant="secondary" loading={upload.busy} onClick={() => pickFile.current?.click()}>내 평면도 올리기</Button>
+              <input ref={pickFile} type="file" accept={ACCEPT} className="sr-only" tabIndex={-1} aria-hidden
+                onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) upload.onFile(f); }} />
+            </>
+          ) : null}
         </div>
       </header>
 
@@ -132,6 +170,7 @@ export function BuildingPage({ sample, building, onChange, title, back }: Props)
                 <Suspense fallback={null}>
                   <BuildingView
                     floors={stableFloors}
+                    place={refs.map(placeOf)}
                     className="absolute inset-0"
                     compactLabels
                     shiftY={0.04} /* 넓은 화면에서 아래 도구 줄(StageBar)에 건물 밑동이 닿지 않게 조금 올린다 */
@@ -236,21 +275,66 @@ export function BuildingPage({ sample, building, onChange, title, back }: Props)
               <p className="text-body-sm text-ink-3">기준에 못 미치는 곳을 찾지 못했어요.</p>
             )}
             <p className="mt-3 text-caption text-ink-3">
-              참고용 검토예요. 법률 자문이 아니고, 법령은 바뀔 수 있으니 국가법령정보센터 원문으로 확인해 주세요. 계단 기준({USE_LABEL[use]}): 폭 {STAIR_STD[use].width / 10}cm 이상 · 단높이 {STAIR_STD[use].riser / 10}cm 이하 · 단너비 {STAIR_STD[use].tread / 10}cm 이상.
+              참고용 검토예요. 법률 자문이 아니고, 법령은 바뀔 수 있으니 국가법령정보센터 원문으로 확인해 주세요. {STAIR_NOTE[use]}
             </p>
           </PanelSection>
 
-          <PanelSection n="02" title="층" meta={<><span className="tabular-nums">{refs.length}</span>개</>}>
+          <PanelSection n="02" title="인식 오류" meta={ready ? <><span className="tabular-nums">{recog.reduce((a, c) => a + c.filter((x) => x.level === "error").length, 0)}</span>개 오류 · 층별</> : undefined}>
+            {ready ? (
+              <ul className="divide-y divide-line border-y border-line" aria-label="층별 인식 오류">
+                {floors.map((f, fi) => {
+                  const cs = recog[fi] ?? [];
+                  const err = cs.filter((c) => c.level === "error"), warn = cs.filter((c) => c.level === "warn");
+                  return (
+                    <li key={`${f.jobId}-${fi}`} className="py-3">
+                      <p className="flex items-baseline justify-between gap-2">
+                        <span className="text-body-sm font-semibold text-ink">{f.name}</span>
+                        <span className="text-label tabular-nums">
+                          {cs.length ? <><span className={err.length ? "font-medium text-danger" : "text-ink-3"}>오류 {err.length}</span><span className="text-ink-3"> · 확인 {warn.length}</span></> : <span className="text-ink-3">문제 없음</span>}
+                        </span>
+                      </p>
+                      {cs.length ? (
+                        <ul className="mt-1 space-y-0.5">
+                          {[...err, ...warn].slice(0, 3).map((c, k) => (
+                            <li key={k} className="text-label text-ink-2"><span className={c.level === "error" ? "text-danger" : "text-ink-3"}>{c.title}</span><span className="text-ink-3"> · {c.id === "plan" ? "도면 전체" : c.id}</span></li>
+                          ))}
+                          {cs.length > 3 ? <li className="text-label text-ink-3">외 {cs.length - 3}개</li> : null}
+                        </ul>
+                      ) : null}
+                      {cs.length && !sampleState ? (
+                        <button type="button" onClick={() => editFloor(fi)} className="mt-1.5 text-label text-ink-2 underline underline-offset-4 hover:text-ink">이 층 고치러 가기 →</button>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : <p className="text-body-sm text-ink-3">층을 불러오는 중…</p>}
+            <p className="mt-2 text-label text-ink-3">도면을 잘못 읽은 것(벽 밖으로 나간 문, 겹친 벽, 안 붙은 벽 등)이에요. 위 위험 검토와 달리 작업 화면에서 값을 고쳐 다시 만들어요.</p>
+          </PanelSection>
+
+          <PanelSection n="03" title="층" meta={<><span className="tabular-nums">{refs.length}</span>개</>}>
             <ul className="border-t border-line">
               {refs.map((f, i) => (
                 <FloorRow key={`${f.jobId}-${i}`} f={f} autoStairs={floors[i]?.stairs.filter((x) => "auto" in x && x.auto).length ?? 0} i={i} n={refs.length} job={sampleState ? null : jobs[f.jobId]} sample={!!sampleState}
                   onPatch={(p) => setFloor(i, p)}
                   onMove={(d) => { const a = [...refs]; [a[i], a[i + d]] = [a[i + d], a[i]]; update({ floors: a.map((x, k) => ({ ...x, name: `${k + 1}F` })) }); }}
                   onRemove={() => update({ floors: refs.filter((_, k) => k !== i).map((x, k) => ({ ...x, name: `${k + 1}F` })) })}
-                  onDrawStair={() => openStairs(i)} />
+                  onDrawStair={() => openStairs(i)} onEdit={() => editFloor(i)} />
               ))}
             </ul>
             {!sampleState ? <AddFloor onAdded={(job) => update({ floors: [...refs, { jobId: job.id, name: `${refs.length + 1}F`, heightMm: 2900, stairs: [] }] })} /> : null}
+            {/* 샘플 건물에는 위층을 붙일 수 없어서(샘플 층은 작업이 아니다) 내 도면으로 새로 시작하는 길을 둔다 */}
+            {sampleState && upload ? (
+              <Dropzone
+                className="mt-4"
+                onFile={upload.onFile}
+                accept={ACCEPT}
+                title="내 평면도로 해 보기"
+                hint={`이미지·DXF, ${MAX_UPLOAD_MB}MB까지 · 평면이 여러 개면 나눠서 모두 올려요`}
+                busy={upload.busy}
+                error={upload.error}
+              />
+            ) : null}
           </PanelSection>
         </aside>
       </div>
@@ -277,9 +361,10 @@ export function BuildingPage({ sample, building, onChange, title, back }: Props)
   );
 }
 
-function FloorRow({ f, autoStairs, i, n, job, sample, onPatch, onMove, onRemove, onDrawStair }: {
+function FloorRow({ f, autoStairs, i, n, job, sample, onPatch, onMove, onRemove, onDrawStair, onEdit }: {
   f: FloorRef; autoStairs: number; i: number; n: number; job: Job | null | undefined; sample: boolean;
   onPatch: (p: Partial<FloorRef>) => void; onMove: (d: -1 | 1) => void; onRemove: () => void; onDrawStair: () => void;
+  onEdit?: () => void; // 이 층 작업 화면으로(돌아올 곳을 남김)
 }) {
   const [h, setH] = useState(String(f.heightMm / 1000));
   useEffect(() => setH(String(f.heightMm / 1000)), [f.heightMm]);
@@ -308,12 +393,45 @@ function FloorRow({ f, autoStairs, i, n, job, sample, onPatch, onMove, onRemove,
           trailing={<span className="text-label text-ink-3">m</span>} hint={`바닥판 ${SLAB_MM}mm 포함`} />
         <Button variant="secondary" size="sm" onClick={onDrawStair}>계단 {f.stairs.length ? `${f.stairs.length}개 · 고치기` : autoStairs ? `${autoStairs}개 확인하기` : "그리기"}</Button>
       </div>
+      {n > 1 ? <PlaceControls f={f} onPatch={onPatch} /> : null}
       <div className="mt-2 flex flex-wrap gap-x-4 text-label">
-        {!sample ? <a href={`#job-${f.jobId}`} className="text-ink-3 underline-offset-4 hover:text-ink hover:underline">이 층 벽·문·창 고치기</a> : null}
+        {!sample && onEdit ? <button type="button" onClick={onEdit} className="text-ink-3 underline-offset-4 hover:text-ink hover:underline">이 층 벽·문·창 고치기</button> : null}
         {dxf && job ? <a href={dxf} download={downloadName(job, "dxf")} className="text-ink-3 underline-offset-4 hover:text-ink hover:underline">.dxf 받기</a> : null}
         {!sample ? <button type="button" onClick={onRemove} className="text-danger underline-offset-4 hover:underline">층 빼기</button> : null}
       </div>
     </li>
+  );
+}
+
+/** 층 방향·위치 맞추기 — 층마다 따로 올린 도면은 방향·여백이 달라 쌓으면 어긋난다(2026-12-03).
+ *  끌기나 휠 없이 누르기만으로 맞추게 버튼으로 둔다(노트북 터치패드에서도). 위에서 본 방향 기준, 이동은 0.5m씩 */
+const STEP_MM = 500;
+function PlaceControls({ f, onPatch }: { f: FloorRef; onPatch: (p: Partial<FloorRef>) => void }) {
+  const p = placeOf(f);
+  const rotate = (d: number) => onPatch({ rot: placeOf({ rot: p.rot + d }).rot });
+  const move = (dx: number, dy: number) => onPatch({ dx: p.dx + dx, dy: p.dy + dy });
+  const btn = "grid h-8 min-w-8 place-items-center border border-line px-2 text-label text-ink-2 hover:bg-surface-2 hover:text-ink";
+  const m = (v: number) => (v / 1000).toFixed(1);
+  const changed = p.rot !== 0 || p.dx !== 0 || p.dy !== 0;
+  return (
+    <div className="mt-3" role="group" aria-label={`${f.name} 방향·위치 맞추기`}>
+      <p className="flex items-baseline justify-between gap-2 text-label text-ink-3">
+        <span>방향·위치 맞추기</span>
+        <span className="tabular-nums" aria-live="polite">회전 {p.rot}° · 이동 {m(p.dx)}, {m(p.dy)} m</span>
+      </p>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+        <button type="button" className={btn} onClick={() => rotate(90)} aria-label={`${f.name} 반시계 방향으로 90도 돌리기`}>↺ 90°</button>
+        <button type="button" className={btn} onClick={() => rotate(5)} aria-label={`${f.name} 반시계 방향으로 5도 돌리기`}>↺ 5°</button>
+        <button type="button" className={btn} onClick={() => rotate(-5)} aria-label={`${f.name} 시계 방향으로 5도 돌리기`}>↻ 5°</button>
+        <button type="button" className={btn} onClick={() => rotate(-90)} aria-label={`${f.name} 시계 방향으로 90도 돌리기`}>↻ 90°</button>
+        <span aria-hidden className="mx-1 h-5 w-px bg-line" />
+        <button type="button" className={btn} onClick={() => move(-STEP_MM, 0)} aria-label={`${f.name} 왼쪽으로 0.5m`}>←</button>
+        <button type="button" className={btn} onClick={() => move(0, STEP_MM)} aria-label={`${f.name} 위쪽으로 0.5m`}>↑</button>
+        <button type="button" className={btn} onClick={() => move(0, -STEP_MM)} aria-label={`${f.name} 아래쪽으로 0.5m`}>↓</button>
+        <button type="button" className={btn} onClick={() => move(STEP_MM, 0)} aria-label={`${f.name} 오른쪽으로 0.5m`}>→</button>
+        {changed ? <button type="button" className="ml-1 text-label text-ink-3 underline-offset-4 hover:text-ink hover:underline" onClick={() => onPatch({ rot: 0, dx: 0, dy: 0 })}>처음대로</button> : null}
+      </div>
+    </div>
   );
 }
 
@@ -330,7 +448,7 @@ function AddFloor({ onAdded }: { onAdded: (j: Job) => void }) {
           if (!f) return;
           if (f.size > MAX_UPLOAD_MB * 1024 * 1024) return setErr(`파일이 너무 커요. ${MAX_UPLOAD_MB}MB 이하로 올려 주세요.`);
           setBusy(true); setErr(undefined);
-          try { onAdded(await createJob(f)); } catch (x) { setErr(x instanceof ApiError ? x.message : "올리지 못했어요."); } finally { setBusy(false); }
+          try { onAdded(await createJobRemembered(f)); } catch (x) { setErr(x instanceof ApiError ? x.message : "올리지 못했어요."); } finally { setBusy(false); }
         }} />
       <Button variant="secondary" block loading={busy} onClick={() => input.current?.click()}>위층 도면 올리기</Button>
       {err ? <p role="alert" className="mt-2 text-body-sm text-danger">{err}</p> : null}
@@ -437,7 +555,12 @@ function StairEditor({ floor, risky, selected, setSelected, onChange, onClose, u
                   { label: "단너비", value: Math.round(stairRiseTread(st, floor.heightMm).tread), unit: "mm" },
                 ]} />
                 <StepsField key={st.id} value={st.steps} onCommit={(v) => set({ steps: v })}
-                  hint={`${USE_LABEL[use]} 기준 단높이 ${std.riser}mm 이하 → ${Math.ceil(floor.heightMm / std.riser)}단 이상`} />
+                  hint={(() => { const r = use === "apartment" && st.kind === "private" ? 200 : std.riser; return `${USE_LABEL[use]}${use === "apartment" ? (st.kind === "private" ? " 세대 내 계단" : " 공용 계단") : ""} 기준 단높이 ${r}mm 이하 → ${Math.ceil(floor.heightMm / r)}단 이상`; })()} />
+                {use === "apartment" ? (
+                  <Select label="계단 종류" value={st.kind ?? "shared"} onChange={(e) => set({ kind: e.target.value as Stair["kind"] })}
+                    hint="공동주택은 공용 계단과 세대 내 계단의 기준이 달라요(주택건설기준 제16조)"
+                    options={[{ value: "shared", label: "공용 계단(계단실) — 폭 1.2m · 단높이 18cm" }, { value: "private", label: "세대 내 계단(복층) — 폭 0.75m · 단높이 20cm" }]} />
+                ) : null}
                 <Select label="오르는 방향" value={st.dir} onChange={(e) => set({ dir: e.target.value as Stair["dir"] })}
                   options={[{ value: "x+", label: "오른쪽으로" }, { value: "x-", label: "왼쪽으로" }, { value: "y+", label: "위쪽으로" }, { value: "y-", label: "아래쪽으로" }]} />
                 {[...byKey.values()].filter((f) => f.floor === floor.index && f.elementId === st.id).map((f, i) => (
@@ -473,33 +596,6 @@ function StepsField({ value, onCommit, hint }: { value: number; onCommit: (v: nu
       onBlur={commit}
       onKeyDown={(e) => e.key === "Enter" && commit()} />
   );
-}
-
-/** 층마다 작업 상태를 불러오고, 아직 인식 중이면 따라간다 */
-export function useFloorJobs(ids: string[]) {
-  const [jobs, setJobs] = useState<Record<string, Job | null>>({});
-  const key = ids.join(",");
-  useEffect(() => {
-    let stop = false;
-    const timers: number[] = [];
-    const load = async (id: string, n = 0) => {
-      try {
-        const j = await getJob(id);
-        if (stop) return;
-        setJobs((m) => ({ ...m, [id]: j }));
-        if (j.status === "queued" || j.status === "running") timers.push(window.setTimeout(() => load(id, n + 1), Math.min(3000, 800 + n * 200)));
-      } catch (e) {
-        if (stop) return;
-        // 잠깐 끊긴 것이면 마지막으로 받은 값을 두고 다시 묻는다. 작업이 없을 때(404)만 "찾을 수 없음"으로
-        if (e instanceof ApiError && retryable(e)) timers.push(window.setTimeout(() => load(id, n + 1), 3000));
-        else setJobs((m) => ({ ...m, [id]: null }));
-      }
-    };
-    ids.forEach((id) => load(id));
-    return () => { stop = true; timers.forEach(clearTimeout); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-  return jobs;
 }
 
 export { buildingHash, defaultFloorHeight };
