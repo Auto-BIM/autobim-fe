@@ -27,6 +27,7 @@ import { createJobRemembered } from "./history";
 import { checkPlan } from "./checks";
 import { rememberReturn } from "./navContext";
 import { stairStepsFor } from "./fixes";
+import { StageNote } from "./StageNote";
 
 const BuildingView = lazy(() => import("./BuildingView").then((m) => ({ default: m.BuildingView })));
 
@@ -133,8 +134,6 @@ export function BuildingPage({ sample, building, onChange, title, back, upload }
           {back ? <button type="button" onClick={back.onClick} className="mb-3 block text-label text-ink-3 underline-offset-4 hover:text-ink hover:underline">← {back.label}</button> : null}
           <p className="eyebrow mb-2">{sampleState ? "샘플 건물" : "내 건물"} · <span className="tabular-nums">{refs.length}</span>개 층</p>
           <h1 className="font-display text-display-sm tracking-display">{sampleState ? "샘플 주택" : title ?? "건물 보기"}</h1>
-          {/* 이 화면이 무엇인지 한 줄 — 작업 화면(한 층 고치기)과 역할이 다르다 */}
-          <p className="mt-1 text-body-sm text-ink-3">층을 쌓아 건물 전체를 보고 계단·위험을 검토하는 화면 · 3D는 화면에서 그린 미리보기예요(받는 파일은 층마다 작업 화면에서)</p>
         </div>
         <div className="flex flex-wrap items-end gap-3">
           <div className="w-48">
@@ -165,6 +164,8 @@ export function BuildingPage({ sample, building, onChange, title, back, upload }
       <div className="grid gap-8 lg:grid-cols-12">
         {/* 무대: 테두리 상자 없이. 층 고르기는 왼쪽 위, 보이기는 아래 가장자리 도구 줄(StageBar — 좁은 화면에선 무대 아래로) */}
         <section aria-label="건물 3D" className="min-w-0 lg:col-span-8">
+          {/* 넓은 화면: 오른쪽 목록을 내려도 무대가 따라온다(sticky) — 전에는 무대가 일찍 끝나 오류를 보며 위아래로 오가야 했다(2026-12-05) */}
+          <div className="lg:sticky lg:top-20">
           <div className="relative stage-backdrop">
             <div className="relative aspect-4/3 overflow-hidden">
               {ready ? (
@@ -187,6 +188,7 @@ export function BuildingPage({ sample, building, onChange, title, back, upload }
               ) : (
                 <p className="grid size-full place-items-center text-body-sm text-ink-3">{refs.length ? "층 도면을 불러오는 중…" : "층을 추가해 주세요"}</p>
               )}
+              {ready ? <StageNote title="건물 미리보기" detail="층을 쌓아 계단·위험을 봐요 · 파일에는 안 들어가요" /> : null}
               {ready ? (
                 <div className="absolute top-3 left-3 z-10">
                   <Segmented
@@ -220,6 +222,7 @@ export function BuildingPage({ sample, building, onChange, title, back, upload }
               <p className="text-body-sm text-ink-3">이 요소에는 걸린 위험이 없어요.</p>
             </PanelSection>
           ) : null}
+          </div>
         </section>
 
         <aside aria-label="검토와 층" className="min-w-0 lg:col-span-4">
