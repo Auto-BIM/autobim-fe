@@ -258,7 +258,7 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
             : onBuilding ? <Button variant="secondary" onClick={onBuilding}>건물로 보기 · 위층 추가</Button> : null}
           {dxf ? (
             <Button {...dxf} variant={!ifc && pending === 0 ? "primary" : "secondary"}>
-              .dxf 받기 <span className={cx("text-label", !ifc && pending === 0 ? "opacity-80" : "text-ink-3")}>벽별 블록</span>
+              .dxf 받기 <span className={cx("text-label", !ifc && pending === 0 ? "opacity-80" : "text-ink-3")}>CAD 호환용</span>
             </Button>
           ) : null}
           {ifc ? (
