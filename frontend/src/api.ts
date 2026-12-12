@@ -115,7 +115,7 @@ export type Drawing = {
   latest_job_id: string | null; // 가장 최근 변환 작업 — 보관 기간이 지나 404일 수 있다(정상)
 };
 
-export type FileKind = "dxf" | "glb" | "json";
+export type FileKind = "dxf" | "glb" | "json" | "ifc"; // ifc: API 0.3.0부터. 만들기에 실패하면 files에서 빠질 수 있다
 
 /** 보충 입력 — 모든 칸이 선택. 모델을 다시 돌리지 않고 Plan만 고쳐 다시 만든다. */
 export type ScaleHint =
