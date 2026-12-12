@@ -180,6 +180,7 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
   const elementItems = preview.review_items.filter((r) => r.element_id !== "plan" && r.element_kind !== "dimension");
 
   const dxf = job.files.dxf ? fileLink(job, "dxf", fileErr) : null;
+  const ifc = job.files.ifc ? fileLink(job, "ifc", fileErr) : null; // 스케치업에서 벽·문·창을 객체로 고칠 때
   const others = (["glb", "json"] as const).filter((k) => job.files[k]);
   // 요소마다 한 줄: 백엔드가 자신 없어 한 것(review) + 값이 이상한 것(checks). 오류가 있는 요소가 먼저
   const rows = useMemo(() => {
@@ -234,7 +235,7 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
 
   return (
     <div className="pt-6">
-      {/* 제목 줄: 파일 이름 · 리비전 | 받기 — 주 버튼은 하나(.dxf), 고칠 내용이 남으면 주 버튼은 "적용"으로 넘어간다 */}
+      {/* 제목 줄: 파일 이름 · 리비전 | 받기 — 주 버튼은 하나(.ifc, 없으면 .dxf), 고칠 내용이 남으면 주 버튼은 "적용"으로 넘어간다 */}
       <header className="flex flex-wrap items-end justify-between gap-x-8 gap-y-4 pb-5">
         <div className="min-w-0">
           <p className="eyebrow mb-2">인식 결과 · 리비전 <span className="tabular-nums">{job.result_revision}</span></p>
@@ -256,8 +257,13 @@ export function Workspace({ job, busy, track, onRestart, onBuilding, onSplit }: 
             : multiPlans ? <Button variant="secondary" onClick={onSplit}>모든 평면을 건물로 보기</Button>
             : onBuilding ? <Button variant="secondary" onClick={onBuilding}>건물로 보기 · 위층 추가</Button> : null}
           {dxf ? (
-            <Button {...dxf} variant={pending === 0 ? "primary" : "secondary"}>
-              .dxf 받기 <span className={cx("text-label", pending === 0 ? "opacity-80" : "text-ink-3")}>벽별 블록</span>
+            <Button {...dxf} variant={!ifc && pending === 0 ? "primary" : "secondary"}>
+              .dxf 받기 <span className={cx("text-label", !ifc && pending === 0 ? "opacity-80" : "text-ink-3")}>벽별 블록</span>
+            </Button>
+          ) : null}
+          {ifc ? (
+            <Button {...ifc} variant={pending === 0 ? "primary" : "secondary"}>
+              .ifc 받기 <span className={cx("text-label", pending === 0 ? "opacity-80" : "text-ink-3")}>SketchUp용</span>
             </Button>
           ) : null}
           <Button variant="text" onClick={onRestart}>다른 도면</Button>
