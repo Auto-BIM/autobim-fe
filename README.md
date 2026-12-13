@@ -3,6 +3,12 @@
 2D 평면도(이미지·DXF)를 올리면 벽·문·창이 **객체별로 나뉜 3D**와 **벽별 블록 .dxf**를 만들어 주는 Auto-BIM의 웹 화면이다.
 인식이 확실하지 않은 요소는 임의로 고치지 않고 사용자에게 보여 주고, 사용자가 확인·수정하면 다시 만든다.
 
+> 📖 **프로젝트 전체 안내는 [Auto-BIM 위키](https://github.com/Auto-BIM/autobim-be/wiki)에 있습니다** (위키는 백엔드 저장소에 둡니다). 이 README는 프론트엔드 코드를 돌리고 고치는 사람을 위한 안내입니다.
+>
+> - 웹 서비스: https://autobim-fe.vercel.app · 화면 쓰는 순서: [사용법](https://github.com/Auto-BIM/autobim-be/wiki/02-%EC%82%AC%EC%9A%A9%EB%B2%95)
+> - 화면 구성·객체별 점검·위험 검토 설명: [프론트엔드 화면](https://github.com/Auto-BIM/autobim-be/wiki/07-%ED%94%84%EB%A1%A0%ED%8A%B8%EC%97%94%EB%93%9C-%ED%99%94%EB%A9%B4)
+> - 세 저장소 연결과 결과 파일: [시스템 구조](https://github.com/Auto-BIM/autobim-be/wiki/04-%EC%8B%9C%EC%8A%A4%ED%85%9C-%EA%B5%AC%EC%A1%B0) · [출력 파일과 SketchUp](https://github.com/Auto-BIM/autobim-be/wiki/08-%EC%B6%9C%EB%A0%A5-%ED%8C%8C%EC%9D%BC%EA%B3%BC-SketchUp)
+
 - 백엔드: 팀 저장소 [Auto-BIM/autobim-be](https://github.com/Auto-BIM/autobim-be) — **계약(API 약속서)은 그쪽 `docs/api.md`**
 - 이 저장소: 프론트엔드만. 처음 보는 사람은 [`FRONTEND_GUIDE.md`](FRONTEND_GUIDE.md)부터 (코드가 어떻게 돌아가는지 설명)
 - 규칙: `AGENTS.md`(풀스택 키트 v3, 0장에 이 프로젝트 정보) · `design/`(디자인 플레이북 v0.2.1 — editorial 디렉션, 이 사이트 값은 `frontend/src/site-theme.css`가 앞선다) · `SITE_REQUEST.md`(요청서와 디자인 결정) · `CHECKLIST.md`(배포 전 점검)
